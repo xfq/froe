@@ -537,6 +537,66 @@ test("exported continuation history omits generated-image calls", async () => {
   }
 });
 
+test("the OpenAI adapter rolls back continuation history when a request fails", async () => {
+  const requests: Array<Record<string, unknown>> = [];
+  const server = createServer(async (request, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    requests.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+    if (requests.length === 1) {
+      response.writeHead(400, { "content-type": "application/json" });
+      response.end(JSON.stringify({ error: { message: "Bad request" } }));
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify(responseWithMessage("recovered")));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("Expected a TCP server address");
+    const provider = new OpenAIProvider(defaultConfig, { apiKey: "test-key", baseURL: `http://127.0.0.1:${address.port}/v1` });
+
+    await assert.rejects(() => collect(provider.turn({ system: "test system", user: "failed turn", tools: [] })));
+    assert.deepEqual(provider.exportHistory(), []);
+
+    const events = await collect(provider.turn({ system: "test system", user: "next turn", tools: [] }));
+    assert.deepEqual(events[0], { type: "text", text: "recovered" });
+    assert.deepEqual(requests[1]?.input, [{ role: "user", content: "next turn" }]);
+  } finally {
+    server.close();
+    await once(server, "close");
+  }
+});
+
+test("the OpenAI adapter rolls back continuation history when event consumption aborts early", async () => {
+  const server = createServer((_request, response) => {
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify(responseWithFunctionCall("read_file", "call_read", JSON.stringify({ path: "a.txt" }))));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  try {
+    const address = server.address();
+    if (address === null || typeof address === "string") throw new Error("Expected a TCP server address");
+    const provider = new OpenAIProvider(defaultConfig, { apiKey: "test-key", baseURL: `http://127.0.0.1:${address.port}/v1` });
+
+    for await (const event of provider.turn({
+      system: "test system",
+      user: "abort mid-stream",
+      tools: [{ name: "read_file", description: "Read", parameters: { type: "object" } }],
+    })) {
+      if (event.type === "action") break;
+    }
+
+    assert.deepEqual(provider.exportHistory(), []);
+  } finally {
+    server.close();
+    await once(server, "close");
+  }
+});
+
 test("resetContinuation drops the in-memory continuation history", async () => {
   const requests: Array<Record<string, unknown>> = [];
   const server = createServer(async (request, response) => {

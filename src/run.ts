@@ -31,11 +31,15 @@ export async function runTask(request: RunRequest): Promise<RunOutcome> {
     request.imageGenerationEnabled ?? false,
   );
   let turns = 0;
+  let pendingActions: Array<{ callId: string; name: string; arguments: unknown }> = [];
+  const recordedCallIds = new Set<string>();
   await emit({ type: "run_started", workspace: request.runtime.workspace, model: request.modelName });
 
   try {
     for (let turn = 1; turn <= request.maxTurns; turn += 1) {
       turns = turn;
+      pendingActions = [];
+      recordedCallIds.clear();
       throwIfAborted(request.signal);
       const actions = [] as Array<{ callId: string; name: string; arguments: unknown }>;
       const modelTurn = {
@@ -63,12 +67,20 @@ export async function runTask(request: RunRequest): Promise<RunOutcome> {
           await emit({ type: "usage", inputTokens: event.inputTokens, outputTokens: event.outputTokens });
         }
       }
+      pendingActions = actions;
 
       if (actions.length === 0) {
         if (generatedImage) return finish(emit, generatedImageOutcome(turn));
         return finish(emit, blocked("The model returned without an explicit finish action.", turn));
       }
       if (actions.some((action) => action.name === "finish") && actions.length > 1) {
+        recordMissingActionResults(
+          request.model,
+          pendingActions,
+          recordedCallIds,
+          "aborted",
+          "The model requested finish alongside other actions; the run was stopped to keep execution unambiguous.",
+        );
         return finish(emit, blocked("The model requested finish alongside other actions; the run was stopped to keep execution unambiguous.", turn));
       }
 
@@ -76,6 +88,7 @@ export async function runTask(request: RunRequest): Promise<RunOutcome> {
         if (action.name === "finish") {
           const result = await executeAction(request, action);
           request.model.recordActionResults([result]);
+          recordedCallIds.add(action.callId);
           await emit({ type: "action_result", result });
           if (!result.ok) return finish(emit, blocked(actionErrorMessage(result), turn));
           const outcome = outcomeFromFinish(result, turn);
@@ -83,15 +96,50 @@ export async function runTask(request: RunRequest): Promise<RunOutcome> {
         }
         const result = await executeAction(request, action);
         request.model.recordActionResults([result]);
+        recordedCallIds.add(action.callId);
         await emit({ type: "action_result", result });
       }
     }
     return finish(emit, blocked(`Froe reached the configured limit of ${request.maxTurns} model turns.`, request.maxTurns));
   } catch (error) {
-    if (request.signal?.aborted) return finish(emit, { status: "cancelled", summary: "The user cancelled this run. Completed changes were left in the workspace.", verification: [], turns });
+    if (request.signal?.aborted) {
+      recordMissingActionResults(
+        request.model,
+        pendingActions,
+        recordedCallIds,
+        "cancelled",
+        "The user cancelled this run before the action completed.",
+      );
+      return finish(emit, { status: "cancelled", summary: "The user cancelled this run. Completed changes were left in the workspace.", verification: [], turns });
+    }
     const message = error instanceof Error ? error.message : String(error);
+    recordMissingActionResults(
+      request.model,
+      pendingActions,
+      recordedCallIds,
+      "aborted",
+      `Run failed before this action completed: ${message}`,
+    );
     return finish(emit, blocked(`Run failed before completion: ${message}`, turns));
   }
+}
+
+function recordMissingActionResults(
+  model: ModelProvider,
+  actions: ReadonlyArray<{ callId: string; name: string }>,
+  recordedCallIds: ReadonlySet<string>,
+  code: string,
+  message: string,
+): void {
+  const missing: ActionResult[] = actions
+    .filter((action) => !recordedCallIds.has(action.callId))
+    .map((action) => ({
+      callId: action.callId,
+      name: action.name,
+      ok: false,
+      output: { code, message },
+    }));
+  if (missing.length > 0) model.recordActionResults(missing);
 }
 
 function generatedImageOutcome(turns: number): RunOutcome {

@@ -65,37 +65,44 @@ export class OpenAIProvider implements ModelProvider {
   }
 
   async *turn(input: ModelTurn): AsyncIterable<ModelEvent> {
-    if (input.user !== undefined) this.#history.push(userMessage(input.user, input.images ?? []));
+    const previousHistory = [...this.#history];
+    let committed = false;
+    try {
+      if (input.user !== undefined) this.#history.push(userMessage(input.user, input.images ?? []));
 
-    const { response, imageGenerationEnabled } = await this.#responseForTurn(input);
+      const { response, imageGenerationEnabled } = await this.#responseForTurn(input);
 
-    const previousItems = this.#history.length;
-    const latestCompaction = response.output.findLastIndex((item) => item.type === "compaction");
-    const continuation = continuationItems(latestCompaction === -1
-      ? response.output
-      : response.output.slice(latestCompaction));
-    if (latestCompaction === -1) this.#history.push(...continuation);
-    else {
-      this.#history = continuation;
-      yield {
-        type: "context_compacted",
-        previousItems,
-        retainedItems: continuation.length,
-        thresholdTokens: this.#config.compactThresholdTokens,
-      };
-    }
+      const previousItems = this.#history.length;
+      const latestCompaction = response.output.findLastIndex((item) => item.type === "compaction");
+      const continuation = continuationItems(latestCompaction === -1
+        ? response.output
+        : response.output.slice(latestCompaction));
+      if (latestCompaction === -1) this.#history.push(...continuation);
+      else {
+        this.#history = continuation;
+        yield {
+          type: "context_compacted",
+          previousItems,
+          retainedItems: continuation.length,
+          thresholdTokens: this.#config.compactThresholdTokens,
+        };
+      }
 
-    for (const item of response.output) {
-      yield* modelEventsFor(item, imageGenerationEnabled ? this.#config.imageGeneration.outputFormat : undefined);
+      for (const item of response.output) {
+        yield* modelEventsFor(item, imageGenerationEnabled ? this.#config.imageGeneration.outputFormat : undefined);
+      }
+      if (response.usage !== undefined) {
+        yield {
+          type: "usage",
+          inputTokens: response.usage.input_tokens,
+          outputTokens: response.usage.output_tokens,
+        };
+      }
+      committed = true;
+      yield { type: "completed" };
+    } finally {
+      if (!committed) this.#history = previousHistory;
     }
-    if (response.usage !== undefined) {
-      yield {
-        type: "usage",
-        inputTokens: response.usage.input_tokens,
-        outputTokens: response.usage.output_tokens,
-      };
-    }
-    yield { type: "completed" };
   }
 
   async #responseForTurn(input: ModelTurn): Promise<{

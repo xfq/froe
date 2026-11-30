@@ -327,6 +327,99 @@ test("a completed finish cannot hide a failed verification", async () => {
   assert.equal(outcome.status, "blocked");
 });
 
+test("a run records synthetic results for all actions when finish is mixed with other actions", async () => {
+  const root = await mkdtemp(join(tmpdir(), "froe-run-"));
+  const recorded: Array<{ callId: string; name: string; ok: boolean }> = [];
+  const baseModel = new ScriptedModel([[
+    {
+      type: "action",
+      action: { callId: "call_read", name: "read_file", arguments: { path: "missing.txt" } },
+    },
+    {
+      type: "action",
+      action: {
+        callId: "call_finish",
+        name: "finish",
+        arguments: {
+          outcome: "completed",
+          summary: "Done.",
+          verification: [{ description: "Checked", result: "passed" }],
+        },
+      },
+    },
+  ]]);
+  const model = {
+    name: baseModel.name,
+    turn: baseModel.turn.bind(baseModel),
+    recordActionResults(results: Array<{ callId: string; name: string; ok: boolean; output: unknown }>): void {
+      for (const result of results) recorded.push({ callId: result.callId, name: result.name, ok: result.ok });
+      baseModel.recordActionResults(results as never);
+    },
+  };
+
+  const outcome = await runTask({
+    task: "Mix finish with read",
+    model,
+    runtime: await runtime(root),
+    instructions: [],
+    modelName: "scripted",
+    maxTurns: 2,
+  });
+
+  assert.equal(outcome.status, "blocked");
+  assert.deepEqual(recorded, [
+    { callId: "call_read", name: "read_file", ok: false },
+    { callId: "call_finish", name: "finish", ok: false },
+  ]);
+});
+
+test("a run records synthetic results for remaining actions when cancelled mid-batch", async () => {
+  const root = await mkdtemp(join(tmpdir(), "froe-run-"));
+  await writeFile(join(root, "a.txt"), "hello\n");
+  const controller = new AbortController();
+  const recorded: Array<{ callId: string; name: string; ok: boolean }> = [];
+  const baseModel = new ScriptedModel([[
+    {
+      type: "action",
+      action: { callId: "call_1", name: "read_file", arguments: { path: "a.txt" } },
+    },
+    {
+      type: "action",
+      action: { callId: "call_2", name: "read_file", arguments: { path: "a.txt" } },
+    },
+  ]]);
+  const model = {
+    name: baseModel.name,
+    turn: baseModel.turn.bind(baseModel),
+    recordActionResults(results: Array<{ callId: string; name: string; ok: boolean; output: unknown }>): void {
+      for (const result of results) recorded.push({ callId: result.callId, name: result.name, ok: result.ok });
+      baseModel.recordActionResults(results as never);
+    },
+  };
+
+  const outcome = await runTask({
+    task: "Read twice then cancel",
+    model,
+    runtime: await runtime(root),
+    instructions: [],
+    modelName: "scripted",
+    maxTurns: 2,
+    signal: controller.signal,
+    emit: (event) => {
+      if (event.type === "action_result" && event.result.callId === "call_1") {
+        controller.abort();
+        throw new Error("Run cancelled");
+      }
+    },
+  });
+
+  assert.equal(outcome.status, "cancelled");
+  assert.deepEqual(recorded, [
+    { callId: "call_1", name: "read_file", ok: true },
+    { callId: "call_2", name: "read_file", ok: false },
+  ]);
+});
+
 test("a run formats agent skills into the system prompt", async () => {
   const root = await mkdtemp(join(tmpdir(), "froe-run-"));
   const model = new ScriptedModel([(turn) => {
