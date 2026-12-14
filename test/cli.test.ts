@@ -202,6 +202,47 @@ test("CLI prints its package version without starting a run", async () => {
   assert.equal(stderr, "");
 });
 
+test("standalone --grain exits before configuration or session startup with static redirected output", async () => {
+  const repository = new URL("..", import.meta.url).pathname;
+  const tsx = new URL("../node_modules/.bin/tsx", import.meta.url).pathname;
+  const configHome = await mkdtemp(join(tmpdir(), "froe-grain-"));
+  await mkdir(join(configHome, "froe"));
+  await writeFile(join(configHome, "froe", "config.json"), "invalid JSON");
+  const { stdout, stderr } = await execFile(tsx, [join(repository, "src/cli.ts"), "--grain"], {
+    cwd: configHome,
+    encoding: "utf8",
+    env: { ...process.env, XDG_CONFIG_HOME: configHome, OPENAI_API_KEY: "", OPENAI_BASE_URL: "invalid" },
+    timeout: 5000,
+  });
+
+  assert.equal(stderr, "");
+  assert.equal(stdout, [
+    "  |~~ / ~~~~~~|",
+    "  |~~~ / ~~~~~|",
+    "  |~~~~ / ~~~~|",
+    "  |~~~~~ / ~~~|",
+    "  |~~~~~~ / ~~|",
+    "",
+    "- cut wherever",
+    "+ split along the grain",
+    "",
+    "Froe. Follow the grain.",
+    "",
+  ].join("\n"));
+  assert.ok(!stdout.includes("\u001b"));
+});
+
+test("--grain remains literal after -- and as an option value", async () => {
+  const repository = new URL("..", import.meta.url).pathname;
+  const tsx = new URL("../node_modules/.bin/tsx", import.meta.url).pathname;
+  const manifest = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+  for (const args of [["--version", "--", "--grain"], ["--model=--grain", "--version"]]) {
+    const { stdout, stderr } = await execFile(tsx, ["src/cli.ts", ...args], { cwd: repository, encoding: "utf8" });
+    assert.equal(stdout, `froe ${manifest.version}\n`);
+    assert.equal(stderr, "");
+  }
+});
+
 test("CLI help documents attachments, additional directories, update control, and Tavily setup", async () => {
   const repository = new URL("..", import.meta.url).pathname;
   const tsx = new URL("../node_modules/.bin/tsx", import.meta.url).pathname;
@@ -212,6 +253,7 @@ test("CLI help documents attachments, additional directories, update control, an
 
   assert.equal(stdout, "");
   assert.match(stderr, /--image <path>.*repeatable/);
+  assert.doesNotMatch(stderr, /--grain/);
   assert.match(stderr, /--add-dir <path>.*repeatable/);
   assert.match(stderr, /--no-update.*automatic update check/);
   assert.match(stderr, /--configure-tavily.*private credential file/);

@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { parseArgs } from "node:util";
+import { setTimeout as delay } from "node:timers/promises";
 import { readFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -34,6 +35,10 @@ interface RunCliOptions extends RunOptions {
 type CliOptions = ConfigureTavilyOptions | RunCliOptions;
 
 async function main(): Promise<void> {
+  if (process.argv.length === 3 && process.argv[2] === "--grain") {
+    await showGrain();
+    return;
+  }
   const mcpCommand = parseMcpCommand(process.argv.slice(2));
   if (mcpCommand !== undefined) {
     await configureFroe({ type: "add_mcp_server", name: mcpCommand.name, server: mcpCommand.server });
@@ -129,6 +134,26 @@ async function main(): Promise<void> {
     process.off("SIGINT", onInterrupt);
     await session.close();
   }
+}
+
+async function showGrain(): Promise<void> {
+  const height = 5;
+  const artwork = (cut: number): string => Array.from({ length: height }, (_, row) => {
+    const grain = "~".repeat(row + 2);
+    const split = row < cut ? " / " : "~~~";
+    return `  |${grain}${split}${"~".repeat(height - row + 1)}|`;
+  }).join("\n") + "\n";
+
+  if (stdout.isTTY === true) {
+    stdout.write(artwork(0));
+    for (let cut = 1; cut <= height; cut++) {
+      await delay(100);
+      stdout.write(`\u001b[${height}A${artwork(cut)}`);
+    }
+  } else {
+    stdout.write(artwork(height));
+  }
+  stdout.write("\n- cut wherever\n+ split along the grain\n\nFroe. Follow the grain.\n");
 }
 
 interface McpAddCommand {
