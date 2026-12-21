@@ -816,3 +816,19 @@ test("workspace configuration cannot select an API endpoint", async () => {
     else process.env.XDG_CONFIG_HOME = previous;
   }
 });
+
+test("actions refuse to mutate files after the run signal is aborted", async () => {
+  const root = await workspace();
+  const target = join(root, "sample.txt");
+  await writeFile(target, "before\n");
+  const controller = new AbortController();
+  controller.abort();
+
+  const result = await (await runtime(root)).execute(action("apply_patch", {
+    changes: [{ path: "sample.txt", oldText: "before", newText: "after" }],
+  }), controller.signal);
+
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.output, { code: "cancelled", message: "Run cancelled" });
+  assert.equal(await readFile(target, "utf8"), "before\n");
+});

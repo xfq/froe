@@ -420,6 +420,141 @@ test("a run records synthetic results for remaining actions when cancelled mid-b
   ]);
 });
 
+test("a cancelled run does not execute remaining actions in the same batch", async () => {
+  const root = await mkdtemp(join(tmpdir(), "froe-run-"));
+  const target = join(root, "a.txt");
+  await writeFile(target, "hello\n");
+  const controller = new AbortController();
+  const recorded: Array<{ callId: string; name: string; ok: boolean; code: unknown }> = [];
+  const baseModel = new ScriptedModel([[
+    {
+      type: "action",
+      action: { callId: "call_1", name: "read_file", arguments: { path: "a.txt" } },
+    },
+    {
+      type: "action",
+      action: {
+        callId: "call_2",
+        name: "apply_patch",
+        arguments: { changes: [{ path: "a.txt", oldText: "hello", newText: "changed" }] },
+      },
+    },
+  ]]);
+  const model = {
+    name: baseModel.name,
+    turn: baseModel.turn.bind(baseModel),
+    recordActionResults(results: Array<{ callId: string; name: string; ok: boolean; output: unknown }>): void {
+      for (const result of results) {
+        const output = result.output as { code?: unknown } | null;
+        recorded.push({ callId: result.callId, name: result.name, ok: result.ok, code: output?.code });
+      }
+      baseModel.recordActionResults(results as never);
+    },
+  };
+
+  const outcome = await runTask({
+    task: "Read then patch after cancellation",
+    model,
+    runtime: await runtime(root),
+    instructions: [],
+    modelName: "scripted",
+    maxTurns: 2,
+    signal: controller.signal,
+    emit: (event) => {
+      if (event.type === "action_result" && event.result.callId === "call_1") controller.abort();
+    },
+  });
+
+  assert.equal(outcome.status, "cancelled");
+  assert.equal(await readFile(target, "utf8"), "hello\n");
+  assert.deepEqual(recorded, [
+    { callId: "call_1", name: "read_file", ok: true, code: undefined },
+    { callId: "call_2", name: "apply_patch", ok: false, code: "cancelled" },
+  ]);
+});
+
+test("cancellation during the final allowed turn reports cancelled instead of max turns", async () => {
+  const root = await mkdtemp(join(tmpdir(), "froe-run-"));
+  await writeFile(join(root, "a.txt"), "hello\n");
+  const controller = new AbortController();
+  const model = new ScriptedModel([[
+    { type: "action", action: { callId: "call_1", name: "read_file", arguments: { path: "a.txt" } } },
+  ]]);
+
+  const outcome = await runTask({
+    task: "Read on the last allowed turn",
+    model,
+    runtime: await runtime(root),
+    instructions: [],
+    modelName: "scripted",
+    maxTurns: 1,
+    signal: controller.signal,
+    emit: (event) => {
+      if (event.type === "action_result" && event.result.callId === "call_1") controller.abort();
+    },
+  });
+
+  assert.equal(outcome.status, "cancelled");
+  assert.match(outcome.summary, /cancelled/i);
+});
+
+test("cancelling an executing command returns a cancelled result and skips later actions", async () => {
+  const root = await mkdtemp(join(tmpdir(), "froe-run-"));
+  const target = join(root, "a.txt");
+  await writeFile(target, "hello\n");
+  const controller = new AbortController();
+  const commandSandbox: CommandSandbox = {
+    async run(_command: CommandInvocation): Promise<SandboxedCommandResult> {
+      controller.abort();
+      return { exitCode: null, signal: "SIGTERM", timedOut: false, output: "", truncated: false };
+    },
+  };
+  const recorded: Array<{ callId: string; name: string; ok: boolean; code: unknown }> = [];
+  const baseModel = new ScriptedModel([[
+    {
+      type: "action",
+      action: { callId: "call_1", name: "run_command", arguments: { executable: "node", args: ["-e", "0"] } },
+    },
+    {
+      type: "action",
+      action: {
+        callId: "call_2",
+        name: "apply_patch",
+        arguments: { changes: [{ path: "a.txt", oldText: "hello", newText: "changed" }] },
+      },
+    },
+  ]]);
+  const model = {
+    name: baseModel.name,
+    turn: baseModel.turn.bind(baseModel),
+    recordActionResults(results: Array<{ callId: string; name: string; ok: boolean; output: unknown }>): void {
+      for (const result of results) {
+        const output = result.output as { code?: unknown } | null;
+        recorded.push({ callId: result.callId, name: result.name, ok: result.ok, code: output?.code });
+      }
+      baseModel.recordActionResults(results as never);
+    },
+  };
+  const instance = await ActionRuntime.create(root, defaultConfig, new Approval(true), commandSandbox);
+
+  const outcome = await runTask({
+    task: "Run then cancel",
+    model,
+    runtime: instance,
+    instructions: [],
+    modelName: "scripted",
+    maxTurns: 2,
+    signal: controller.signal,
+  });
+
+  assert.equal(outcome.status, "cancelled");
+  assert.equal(await readFile(target, "utf8"), "hello\n");
+  assert.deepEqual(recorded, [
+    { callId: "call_1", name: "run_command", ok: false, code: "cancelled" },
+    { callId: "call_2", name: "apply_patch", ok: false, code: "cancelled" },
+  ]);
+});
+
 test("a run formats agent skills into the system prompt", async () => {
   const root = await mkdtemp(join(tmpdir(), "froe-run-"));
   const model = new ScriptedModel([(turn) => {

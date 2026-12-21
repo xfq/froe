@@ -197,19 +197,20 @@ export class ActionRuntime {
 
   async execute(request: ActionRequest, signal?: AbortSignal): Promise<ActionResult> {
     try {
+      throwIfActionCancelled(signal);
       switch (request.name) {
         case "list_files":
-          return success(request, await this.listFiles(parseListArgs(request.arguments)));
+          return success(request, await this.listFiles(parseListArgs(request.arguments), signal));
         case "read_file":
-          return success(request, await this.readFile(parseReadArgs(request.arguments)));
+          return success(request, await this.readFile(parseReadArgs(request.arguments), signal));
         case "search":
-          return success(request, await this.search(parseSearchArgs(request.arguments)));
+          return success(request, await this.search(parseSearchArgs(request.arguments), signal));
         case "web_search":
           return success(request, await this.webSearch(parseWebSearchArgs(request.arguments), signal));
         case "apply_patch": {
           const changes = parsePatchArgs(request.arguments);
           await this.#requireApprovalIfNeeded(request, changes.some((change) => change.newText === null), changes.some((change) => change.newText === null) ? "Deleting a workspace file requires approval." : undefined, true, "policy", signal);
-          return success(request, await this.applyPatch(changes));
+          return success(request, await this.applyPatch(changes, signal));
         }
         case "run_command": {
           const command = parseCommandArgs(request.arguments, this.#config.limits.commandTimeoutMs);
@@ -245,7 +246,8 @@ export class ActionRuntime {
     }
   }
 
-  async listFiles(args: { path: string; maxEntries: number }): Promise<JsonValue> {
+  async listFiles(args: { path: string; maxEntries: number }, signal?: AbortSignal): Promise<JsonValue> {
+    throwIfActionCancelled(signal);
     const directory = await this.resolveExisting(args.path);
     const directoryStat = await stat(directory);
     if (!directoryStat.isDirectory()) throw new ActionError("not_directory", `${args.path} is not a directory`);
@@ -262,7 +264,8 @@ export class ActionRuntime {
     };
   }
 
-  async readFile(args: { path: string; startLine: number; endLine?: number }): Promise<JsonValue> {
+  async readFile(args: { path: string; startLine: number; endLine?: number }, signal?: AbortSignal): Promise<JsonValue> {
+    throwIfActionCancelled(signal);
     const path = await this.resolveExisting(args.path);
     const fileStat = await stat(path);
     if (!fileStat.isFile()) throw new ActionError("not_file", `${args.path} is not a file`);
@@ -310,33 +313,39 @@ export class ActionRuntime {
     };
   }
 
-  async search(args: { query: string; path: string; maxResults: number }): Promise<JsonValue> {
+  async search(args: { query: string; path: string; maxResults: number }, signal?: AbortSignal): Promise<JsonValue> {
+    throwIfActionCancelled(signal);
     const target = await this.resolveExisting(args.path);
-    const ripgrepResult = await this.searchWithRipgrep(args, target);
+    const ripgrepResult = await this.searchWithRipgrep(args, target, signal);
     if (ripgrepResult !== undefined) return ripgrepResult;
-    return this.searchWithNode(args, target);
+    throwIfActionCancelled(signal);
+    return this.searchWithNode(args, target, signal);
   }
 
   async webSearch(args: { query: string; maxResults: number; searchDepth: "basic" | "advanced" }, signal?: AbortSignal): Promise<JsonValue> {
+    throwIfActionCancelled(signal);
     if (!this.#webSearch.isConfigured) throw new ActionError("web_search_unavailable", "TAVILY_API_KEY is required to use web_search.");
     try {
       return await this.#webSearch.search({ ...args, ...(signal === undefined ? {} : { signal }) });
     } catch (error) {
+      if (signal?.aborted) throw new ActionError("cancelled", "Run cancelled");
       if (error instanceof TavilyWebSearchError) throw new ActionError(error.code, error.message);
       throw error;
     }
   }
 
-  async searchWithNode(args: { query: string; path: string; maxResults: number }, target: string): Promise<JsonValue> {
+  async searchWithNode(args: { query: string; path: string; maxResults: number }, target: string, signal?: AbortSignal): Promise<JsonValue> {
     const results: JsonValue[] = [];
     let skippedBinary = 0;
     const visit = async (path: string): Promise<void> => {
+      throwIfActionCancelled(signal);
       if (results.length >= args.maxResults) return;
       const itemStat = await lstat(path);
       if (itemStat.isSymbolicLink()) return;
       if (itemStat.isDirectory()) {
         const entries = await readdir(path, { withFileTypes: true });
         for (const entry of entries.sort((left, right) => left.name.localeCompare(right.name))) {
+          throwIfActionCancelled(signal);
           if (ignoredDirectories.has(entry.name) || entry.isSymbolicLink()) continue;
           await visit(join(path, entry.name));
           if (results.length >= args.maxResults) break;
@@ -361,32 +370,36 @@ export class ActionRuntime {
     return { query: args.query, results, truncated: results.length >= args.maxResults, skippedBinary };
   }
 
-  async searchWithRipgrep(args: { query: string; path: string; maxResults: number }, target: string): Promise<JsonValue | undefined> {
+  async searchWithRipgrep(args: { query: string; path: string; maxResults: number }, target: string, signal?: AbortSignal): Promise<JsonValue | undefined> {
+    throwIfActionCancelled(signal);
     let result: SandboxedCommandResult;
     try {
       result = await this.#commandSandbox.run({
         executable: "rg",
         args: [
-        "--json",
-        "--fixed-strings",
-        "--line-number",
-        "--hidden",
-        "--glob", "!.git/**",
-        "--glob", "!node_modules/**",
-        "--glob", "!dist/**",
-        "--glob", "!.froe/**",
-        "--",
-        args.query,
-        target,
+          "--json",
+          "--fixed-strings",
+          "--line-number",
+          "--hidden",
+          "--glob", "!.git/**",
+          "--glob", "!node_modules/**",
+          "--glob", "!dist/**",
+          "--glob", "!.froe/**",
+          "--",
+          args.query,
+          target,
         ],
         cwd: this.#workspace,
         env: this.commandEnvironment(),
         timeoutMs: this.#config.limits.commandTimeoutMs,
         maxOutputBytes: Math.max(this.#config.limits.readBytes * 4, 128 * 1024),
+        ...(signal === undefined ? {} : { signal }),
       });
     } catch {
+      if (signal?.aborted) throw new ActionError("cancelled", "Run cancelled");
       return undefined;
     }
+    throwIfActionCancelled(signal);
     if (result.denial !== undefined || result.timedOut || (result.exitCode !== 0 && result.exitCode !== 1 && result.exitCode !== null)) return undefined;
     const results: JsonValue[] = [];
     for (const line of result.output.split("\n")) {
@@ -409,9 +422,11 @@ export class ActionRuntime {
     return { query: args.query, results, truncated: results.length >= args.maxResults, skippedBinary: 0 };
   }
 
-  async applyPatch(changes: PatchChange[]): Promise<JsonValue> {
+  async applyPatch(changes: PatchChange[], signal?: AbortSignal): Promise<JsonValue> {
+    throwIfActionCancelled(signal);
     const staged = new Map<string, StagedFile>();
     for (const change of changes) {
+      throwIfActionCancelled(signal);
       const candidate = await this.resolveCandidate(change.path);
       const exists = await this.pathExists(change.path);
       const key = exists ? await this.resolveExisting(change.path) : candidate;
@@ -435,6 +450,7 @@ export class ActionRuntime {
     const temporaryPaths = new Map<string, string>();
     const applied: StagedFile[] = [];
     try {
+      throwIfActionCancelled(signal);
       for (const item of changed) {
         if (item.content === null) continue;
         await mkdir(dirname(item.path), { recursive: true });
@@ -443,6 +459,7 @@ export class ActionRuntime {
         await writeFile(temporary, item.content, item.mode === undefined ? undefined : { mode: item.mode });
       }
       for (const item of changed) {
+        throwIfActionCancelled(signal);
         if (item.content === null) {
           await unlink(item.path);
           applied.push(item);
@@ -471,6 +488,7 @@ export class ActionRuntime {
   }
 
   async runCommand(command: CommandAction, request: ActionRequest, signal?: AbortSignal): Promise<JsonValue> {
+    throwIfActionCancelled(signal);
     const cwd = await this.resolveExisting(command.cwd);
     const cwdStat = await stat(cwd);
     if (!cwdStat.isDirectory()) throw new ActionError("not_directory", `${command.cwd} is not a directory`);
@@ -484,14 +502,19 @@ export class ActionRuntime {
       ...(signal === undefined ? {} : { signal }),
     };
     const exceptions: SandboxException[] = [];
+    throwIfActionCancelled(signal);
     let result = await this.#commandSandbox.run(invocation);
+    throwIfActionCancelled(signal);
     for (let retry = 0; result.denial !== undefined && retry < maximumSandboxRetries; retry += 1) {
+      throwIfActionCancelled(signal);
       const additions = newSandboxExceptions(exceptions, result.denial.exceptions);
       if (additions.length === 0) throw new ActionError("command_sandbox_blocked", `${result.denial.reason} Froe could not construct a narrow retry exception.`);
       const retryReason = `${result.denial.reason} Approve ${describeSandboxExceptions(additions)} and rerun the command once? The previous attempt may already have changed files inside the workspace.`;
       await this.#requireApprovalIfNeeded(request, true, retryReason, result.denial.destructive, "sandbox_exception", signal);
+      throwIfActionCancelled(signal);
       exceptions.push(...additions);
       result = await this.#commandSandbox.run(invocation, exceptions);
+      throwIfActionCancelled(signal);
     }
     if (result.denial !== undefined) {
       throw new ActionError("command_sandbox_blocked", `${result.denial.reason} The command remained blocked after ${maximumSandboxRetries} narrow retries.`);
@@ -596,6 +619,10 @@ class ActionError extends Error {
   constructor(readonly code: string, message: string) {
     super(message);
   }
+}
+
+function throwIfActionCancelled(signal: AbortSignal | undefined): void {
+  if (signal?.aborted) throw new ActionError("cancelled", "Run cancelled");
 }
 
 function success(request: ActionRequest, output: JsonValue): ActionResult {

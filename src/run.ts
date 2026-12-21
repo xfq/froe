@@ -68,6 +68,7 @@ export async function runTask(request: RunRequest): Promise<RunOutcome> {
         }
       }
       pendingActions = actions;
+      throwIfAborted(request.signal);
 
       if (actions.length === 0) {
         if (generatedImage) return finish(emit, generatedImageOutcome(turn));
@@ -85,6 +86,7 @@ export async function runTask(request: RunRequest): Promise<RunOutcome> {
       }
 
       for (const action of actions) {
+        throwIfAborted(request.signal);
         if (action.name === "finish") {
           const result = await executeAction(request, action);
           request.model.recordActionResults([result]);
@@ -99,6 +101,7 @@ export async function runTask(request: RunRequest): Promise<RunOutcome> {
         recordedCallIds.add(action.callId);
         await emit({ type: "action_result", result });
       }
+      throwIfAborted(request.signal);
     }
     return finish(emit, blocked(`Froe reached the configured limit of ${request.maxTurns} model turns.`, request.maxTurns));
   } catch (error) {
