@@ -832,3 +832,73 @@ test("actions refuse to mutate files after the run signal is aborted", async () 
   assert.deepEqual(result.output, { code: "cancelled", message: "Run cancelled" });
   assert.equal(await readFile(target, "utf8"), "before\n");
 });
+
+test("approval granted after cancellation cannot delete a file", async (t) => {
+  const root = await workspace();
+  const target = join(root, "keep.txt");
+  await writeFile(target, "keep");
+  const controller = new AbortController();
+  const approval = new FixedApproval(true);
+  const request = t.mock.method(approval, "request", async () => {
+    controller.abort();
+    return true;
+  });
+  const instance = await ActionRuntime.create(root, defaultConfig, approval, new FallbackCommandSandbox());
+  const result = await instance.execute(action("apply_patch", {
+    changes: [{ path: "keep.txt", oldText: "keep", newText: null }],
+  }), controller.signal);
+
+  assert.equal(request.mock.callCount(), 1);
+  assert.equal(result.ok, false);
+  assert.equal((result.output as { code: string }).code, "cancelled");
+  assert.equal(await readFile(target, "utf8"), "keep");
+});
+
+test("cancelling in the approval hook skips the approval gate", async () => {
+  const controller = new AbortController();
+  const approval = new FixedApproval(true);
+  const instance = await ActionRuntime.create(await workspace(), defaultConfig, approval, new FallbackCommandSandbox(), {
+    onApprovalRequested: () => controller.abort(),
+  });
+  const result = await instance.execute(action("apply_patch", {
+    changes: [{ path: "keep.txt", oldText: "keep", newText: null }],
+  }), controller.signal);
+
+  assert.equal(result.ok, false);
+  assert.equal((result.output as { code: string }).code, "approval_cancelled");
+  assert.deepEqual(approval.requests, []);
+});
+
+test("web search reports cancellation when the in-flight request rejects", async () => {
+  const controller = new AbortController();
+  const webSearch: WebSearch = {
+    isConfigured: true,
+    async search(request) {
+      assert.equal(request.signal, controller.signal);
+      controller.abort();
+      throw new Error("Connection closed");
+    },
+  };
+  const instance = await ActionRuntime.create(await workspace(), defaultConfig, new FixedApproval(true), new FallbackCommandSandbox(), {}, [], webSearch);
+  const result = await instance.execute(action("web_search", { query: "needle" }), controller.signal);
+
+  assert.equal(result.ok, false);
+  assert.equal((result.output as { code: string }).code, "cancelled");
+});
+
+test("cancelling ripgrep skips the Node search fallback", async (t) => {
+  const controller = new AbortController();
+  const instance = await runtime(await workspace(), true, {
+    async run(command) {
+      assert.equal(command.signal, controller.signal);
+      controller.abort();
+      throw new Error("Search interrupted");
+    },
+  });
+  const fallback = t.mock.method(instance, "searchWithNode");
+  const result = await instance.execute(action("search", { query: "needle" }), controller.signal);
+
+  assert.equal(result.ok, false);
+  assert.equal((result.output as { code: string }).code, "cancelled");
+  assert.equal(fallback.mock.callCount(), 0);
+});

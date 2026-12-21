@@ -90,6 +90,8 @@ Tavily is optional and is enabled after `froe --configure-tavily` saves its key 
 
 ### Model continuation and compaction
 
+The provider commits the turn before yielding `completed`. The run loop marks its actions as pending before checking cancellation at that event, so each committed call receives a result even if execution never starts.
+
 The OpenAI adapter sends `store: false` and requests server-side compaction at 200,000 tokens by default. `/model <model-id>` changes only the active provider request model in the current process; it preserves continuation input and does not persist a configuration override. Image-generation calls are omitted from continuation because their IDs require server-side response storage and cannot be replayed with `store: false`. When a response contains a compaction checkpoint, the adapter discards all earlier in-memory continuation items and retains the checkpoint plus subsequent output. The emitted `context_compacted` event contains only the previous and retained item counts and the configured threshold. Neither the opaque checkpoint nor source-bearing model history is written to terminal output or the run record.
 
 ### Conversation history

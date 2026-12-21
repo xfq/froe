@@ -51,6 +51,7 @@ export async function runTask(request: RunRequest): Promise<RunOutcome> {
       };
       let generatedImage = false;
       for await (const event of request.model.turn(modelTurn)) {
+        if (event.type === "completed") pendingActions = actions;
         throwIfAborted(request.signal);
         if (event.type === "text") {
           await emit({ type: "model_text", text: event.text });

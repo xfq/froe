@@ -632,3 +632,51 @@ test("a run appends user-configured instructions to the system prompt", async ()
 
   assert.equal(outcome.status, "completed");
 });
+
+test("an already cancelled run never starts a model turn", async (t) => {
+  const model = new ScriptedModel([]);
+  const turn = t.mock.method(model, "turn");
+  const outcome = await runTask({
+    task: "Already cancelled",
+    model,
+    runtime: await runtime(await mkdtemp(join(tmpdir(), "froe-run-"))),
+    instructions: [],
+    modelName: model.name,
+    maxTurns: 1,
+    signal: AbortSignal.abort(),
+  });
+
+  assert.equal(outcome.status, "cancelled");
+  assert.equal(turn.mock.callCount(), 0);
+});
+
+for (const committed of [false, true]) {
+  test(`cancellation after an action request ${committed ? "pairs a committed call with a cancelled result" : "leaves no results for a rolled-back turn"}`, async (t) => {
+    const controller = new AbortController();
+    const model = new ScriptedModel([[
+      { type: "action", action: { callId: "read", name: "read_file", arguments: { path: "a.txt" } } },
+      committed ? { type: "completed" } : { type: "text", text: "Still generating" },
+    ]]);
+    const record = t.mock.method(model, "recordActionResults");
+    const instance = await runtime(await mkdtemp(join(tmpdir(), "froe-run-")));
+    const execute = t.mock.method(instance, "execute");
+    const outcome = await runTask({
+      task: "Read once",
+      model,
+      runtime: instance,
+      instructions: [],
+      modelName: model.name,
+      maxTurns: 1,
+      signal: controller.signal,
+      emit(event) {
+        if (event.type === "action_requested") controller.abort();
+      },
+    });
+
+    assert.equal(outcome.status, "cancelled");
+    assert.equal(execute.mock.callCount(), 0);
+    const results = record.mock.calls.flatMap((call) => call.arguments[0]);
+    assert.deepEqual(results.map(({ callId, ok, output }) => ({ callId, ok, code: (output as { code: string }).code })),
+      committed ? [{ callId: "read", ok: false, code: "cancelled" }] : []);
+  });
+}
